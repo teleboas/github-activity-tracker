@@ -159,6 +159,19 @@ user's active repositories ranked as low as 40th while only 16 were active at
 all, so raising `--repo-limit` would have scanned the wrong repositories more
 expensively.
 
+### Which commits get read
+
+Commit search and the REST commits endpoint only read a repository's default
+branch. Two more passes find work that is not merged:
+
+- every branch of each checked repository (repository method only)
+- the commits of every pull request the user opened that was updated since the
+  start of the month (both methods), which GitHub keeps after a branch is
+  deleted
+
+A rebase merge or a cherry-pick copies a commit under a new SHA. The copy is
+listed once, matched on its author date and subject.
+
 PR reviews are looked up by asking search which pull requests the user reviewed,
 rather than by inspecting every pull request in every repository.
 
@@ -182,7 +195,7 @@ while `docs-repo-name` reads both the code and the wiki activity.
 
 ## Which day an activity counts towards
 
-Commit days come from the search API, which preserves the author's UTC offset,
+Commit days come from commit search and GraphQL, which preserve the author's UTC offset,
 so work done at 00:50 +02:00 counts as that day rather than the previous one in
 UTC. Commits whose author date carries no offset, which is common for commits
 made on a server, fall back to UTC.
@@ -199,6 +212,9 @@ by GitHub in UTC, and is counted on the UTC day.
   re-running, so keep the report generated at the time.
 - **Search caps at 1000 results**, so a month with more matching commits than
   that will fall back to what the repository scan finds.
+- **Commits that were never pushed**, or whose branch was deleted without a pull
+  request, cannot be found. On a branch without a pull request, a commit whose
+  email is not linked to the user's GitHub account is missed as well.
 - **Merge commits** carry the offset of whoever's environment created them,
   which is usually but not always the person credited as author.
 

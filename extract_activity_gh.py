@@ -29,6 +29,9 @@ class GitHubCLIActivityTracker:
         self.daily_activity = defaultdict(list)
         # Global deduplication tracking
         self.seen_commits = set()  # Track commit SHAs globally
+        # The same commits by content, as a rebase or cherry-pick gives a copy
+        # a new SHA. See _commit_key.
+        self.seen_commit_keys = set()
         self.seen_prs = set()  # Track PR (repo, number) tuples globally
         # API usage counters
         self.api_call_count = 0      # HTTP requests actually sent
@@ -38,6 +41,8 @@ class GitHubCLIActivityTracker:
         # Review days, once looked up. Both methods need them, and the lookup
         # costs a request per reviewed PR.
         self.review_days = None
+        # Days with commits in the user's pull requests, once looked up
+        self.pr_commit_days = None
         # Calls that failed, so an incomplete report can say so
         self.failures = []
         # Titles of issues and PRs, keyed by (repo, number), and first lines
@@ -122,7 +127,7 @@ class GitHubCLIActivityTracker:
         return sum(1 for line in stderr.splitlines()
                    if line.startswith('* Request to '))
 
-    def _run_gh_command(self, cmd: List[str], **kwargs) -> subprocess.CompletedProcess:
+    def _run_gh_command(self, cmd: List[str], label: str = None, **kwargs) -> subprocess.CompletedProcess:
         """Run a gh command and count the HTTP requests it makes.
 
         A single gh subprocess can send many requests: --paginate walks one
@@ -131,18 +136,22 @@ class GitHubCLIActivityTracker:
         of magnitude, so count the requests instead. GH_DEBUG=api makes gh
         log every request to stderr, which every caller already captures.
         The token is redacted in that output.
+
+        label names the call in a failure, for a command that does not
+        identify itself, such as a GraphQL query.
         """
+        label = label or self._describe_command(cmd)
         kwargs.setdefault('env', dict(os.environ, GH_DEBUG='api'))
         self.gh_command_count += 1
         try:
             result = subprocess.run(cmd, **kwargs)
         except subprocess.CalledProcessError as e:
             self.api_call_count += self._count_requests(e.stderr)
-            self._record_failure(self._describe_command(cmd), e.stderr)
+            self._record_failure(label, e.stderr)
             raise
         self.api_call_count += self._count_requests(result.stderr)
         if result.returncode != 0:
-            self._record_failure(self._describe_command(cmd), result.stderr)
+            self._record_failure(label, result.stderr)
         return result
 
     def _scan_repo_comments(self, kind: str, repo_name: str, start_date: datetime,
@@ -287,6 +296,9 @@ class GitHubCLIActivityTracker:
                                 continue
 
                             self.seen_commits.add(commit_sha)
+                            self.seen_commit_keys.add(self._commit_key(
+                                commit_info.get('repo', 'unknown'), commit_date,
+                                commit_info.get('message', '')))
                             commit_days.add(day_str)
                             message = commit_info.get('message', '').split('\n')[0][:60]
                             self.add_activity(day_str, "Commit",
@@ -302,6 +314,178 @@ class GitHubCLIActivityTracker:
             self._record_failure("Commit search failed", str(e))
 
         return commit_days
+
+    @staticmethod
+    def _commit_key(repo_name: str, commit_date: datetime, message: str) -> tuple:
+        """Identify a commit by content, so copies of it are listed once.
+
+        A rebase merge or a cherry-pick keeps the author date and the message
+        but changes the SHA, so the branch and the default branch would each
+        contribute an entry for the same work.
+        """
+        return (repo_name, commit_date.astimezone(timezone.utc),
+                message.split('\n')[0])
+
+    def _graphql(self, query: str, label: str, **variables) -> dict:
+        """Run a GraphQL query and return its data, or None if it failed.
+
+        The REST commit endpoints convert author dates to UTC. GraphQL returns
+        them with the author's own offset, as commit search does.
+        """
+        cmd = ['gh', 'api', 'graphql', '-f', f'query={query}']
+        for name, value in variables.items():
+            if value is not None:
+                cmd += ['-f', f'{name}={value}']
+        result = self._run_gh_command(cmd, label=label, capture_output=True, text=True)
+        if result.returncode != 0:
+            return None
+        return json.loads(result.stdout)['data']
+
+    def _add_graphql_commits(self, repo_name: str, commits: List[Dict],
+                             start_date: datetime, end_date: datetime) -> Set[str]:
+        """Record the user's commits among GraphQL commit nodes."""
+        days = set()
+        for commit in commits:
+            author = commit['author']
+            if commit['oid'] in self.seen_commits:
+                continue
+            if not self._is_user_commit((author['user'] or {}).get('login', ''),
+                                        author['name'] or '', author['email'] or ''):
+                continue
+            commit_date = datetime.fromisoformat(author['date'].replace('Z', '+00:00'))
+            # Compare calendar days, as in _get_commit_days_via_search
+            day_str = commit_date.strftime('%Y-%m-%d')
+            if not start_date.strftime('%Y-%m-%d') <= day_str <= end_date.strftime('%Y-%m-%d'):
+                continue
+            self.seen_commits.add(commit['oid'])
+            key = self._commit_key(repo_name, commit_date, commit['message'])
+            if key in self.seen_commit_keys:
+                continue
+            self.seen_commit_keys.add(key)
+            days.add(day_str)
+            subject = commit['message'].split('\n')[0][:60]
+            self.add_activity(day_str, "Commit", f"{commit['oid'][:7]}: {subject}", repo_name)
+        return days
+
+    def _get_branch_commit_days(self, repos: List[str], start_date: datetime,
+                                end_date: datetime) -> Set[str]:
+        """Get commit days from every branch of the given repositories.
+
+        Commit search and the REST commits endpoint only read the default
+        branch, so work on a branch that is not merged yet is invisible to
+        them, and a day spent on it looks like a day off.
+        """
+        days = set()
+        # The author filter needs the account's node ID, not its login
+        result = self._run_gh_command(
+            ['gh', 'api', f'users/{self.username}', '--jq', '.node_id'],
+            capture_output=True, text=True)
+        if result.returncode != 0:
+            # _run_gh_command has already recorded the failure
+            return days
+        user_id = result.stdout.strip()
+
+        # One day early: 00:30+02:00 on the 1st is still the previous day in UTC
+        since = (start_date - timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        history = '''history(first: 100, after: $commits, since: $since, author: {id: $user}) {
+            pageInfo { hasNextPage endCursor }
+            nodes { oid message author { date name email user { login } } }
+        }'''
+        refs_query = '''query($org: String!, $repo: String!, $user: ID!,
+                $since: GitTimestamp!, $refs: String, $commits: String) {
+            repository(owner: $org, name: $repo) {
+                refs(refPrefix: "refs/heads/", first: 50, after: $refs) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { target { ... on Commit { oid ''' + history + ''' } } }
+                }
+            }
+        }'''
+        # Later pages of one branch, for a branch with over 100 commits
+        branch_query = '''query($org: String!, $repo: String!, $user: ID!,
+                $since: GitTimestamp!, $head: GitObjectID!, $commits: String) {
+            repository(owner: $org, name: $repo) {
+                object(oid: $head) { ... on Commit { ''' + history + ''' } }
+            }
+        }'''
+
+        for repo_name in repos:
+            label = f"branch commits in {repo_name}"
+            common = dict(org=self.org, repo=repo_name, user=user_id, since=since)
+            cursor = None
+            while True:
+                data = self._graphql(refs_query, label, refs=cursor, **common)
+                if data is None:
+                    break
+                refs = data['repository']['refs']
+                for ref in refs['nodes']:
+                    head = ref['target'].get('oid')
+                    page = ref['target'].get('history')
+                    while page:
+                        days.update(self._add_graphql_commits(
+                            repo_name, page['nodes'], start_date, end_date))
+                        if not page['pageInfo']['hasNextPage']:
+                            break
+                        more = self._graphql(branch_query, label, head=head,
+                                             commits=page['pageInfo']['endCursor'], **common)
+                        page = more and more['repository']['object']['history']
+                if not refs['pageInfo']['hasNextPage']:
+                    break
+                cursor = refs['pageInfo']['endCursor']
+
+        if self.verbose:
+            print(f"Found {len(days)} days with commits only on other branches")
+        return days
+
+    def _get_pr_commit_days(self, start_date: datetime, end_date: datetime) -> Set[str]:
+        """Get commit days from the user's own pull requests.
+
+        A pull request keeps its commits after its branch is deleted, whether
+        it was squashed, rebased or closed without merging.
+        """
+        if self.pr_commit_days is not None:
+            return self.pr_commit_days
+
+        days = set()
+        since = (start_date - timedelta(days=1)).strftime('%Y-%m-%d')
+        search = f'org:{self.org} type:pr author:{self.username} updated:>={since}'
+        commits = '''commits(first: 100, after: $commits) {
+            pageInfo { hasNextPage endCursor }
+            nodes { commit { oid message author { date name email user { login } } } }
+        }'''
+        search_query = '''query($search: String!, $prs: String, $commits: String) {
+            search(type: ISSUE, query: $search, first: 25, after: $prs) {
+                pageInfo { hasNextPage endCursor }
+                nodes { ... on PullRequest { id repository { name } ''' + commits + ''' } }
+            }
+        }'''
+        pr_query = '''query($id: ID!, $commits: String) {
+            node(id: $id) { ... on PullRequest { ''' + commits + ''' } }
+        }'''
+
+        cursor = None
+        while True:
+            data = self._graphql(search_query, "pull request commits", search=search, prs=cursor)
+            if data is None:
+                break
+            for pr in data['search']['nodes']:
+                page = pr['commits']
+                while page:
+                    days.update(self._add_graphql_commits(
+                        pr['repository']['name'], [n['commit'] for n in page['nodes']],
+                        start_date, end_date))
+                    if not page['pageInfo']['hasNextPage']:
+                        break
+                    more = self._graphql(pr_query, "pull request commits", id=pr['id'],
+                                         commits=page['pageInfo']['endCursor'])
+                    page = more and more['node']['commits']
+            if not data['search']['pageInfo']['hasNextPage']:
+                break
+            cursor = data['search']['pageInfo']['endCursor']
+
+        if self.verbose:
+            print(f"Found {len(days)} days with commits only in pull requests")
+        self.pr_commit_days = days
+        return days
 
     def _get_active_repos(self, start_date: datetime, end_date: datetime) -> Set[str]:
         """Find repositories the user touched in the month, by search.
@@ -381,6 +565,11 @@ class GitHubCLIActivityTracker:
         # the author's UTC offset, and whichever pass sees a commit first
         # decides which day it lands on.
         activity_days.update(self._get_commit_days_via_search(start_date, end_date))
+
+        # Search and the scan below read default branches only. These two read
+        # the rest, and also keep the UTC offset, so they go before the scan.
+        activity_days.update(self._get_pr_commit_days(start_date, end_date))
+        activity_days.update(self._get_branch_commit_days(repos, start_date, end_date))
 
         for repo_name in repos:
             if self.verbose:
@@ -518,6 +707,11 @@ class GitHubCLIActivityTracker:
                                 self.seen_commits.add(commit_sha)
 
                                 commit_date = datetime.fromisoformat(commit_data['date'].replace('Z', '+00:00'))
+                                key = self._commit_key(repo_name, commit_date,
+                                                       commit_data.get('message', ''))
+                                if key in self.seen_commit_keys:
+                                    continue
+                                self.seen_commit_keys.add(key)
                                 # Filter by date range locally
                                 if start_date <= commit_date <= end_date:
                                     day_str = commit_date.strftime('%Y-%m-%d')
@@ -859,6 +1053,10 @@ class GitHubCLIActivityTracker:
         # Commits come from the shared search pass, which keeps the author's
         # UTC offset. See _get_commit_days_via_search.
         activity_days.update(self._get_commit_days_via_search(start_date, end_date))
+
+        # Commit search reads default branches only, so read the commits of the
+        # user's pull requests as well.
+        activity_days.update(self._get_pr_commit_days(start_date, end_date))
 
         # Search for pull requests
         try:
