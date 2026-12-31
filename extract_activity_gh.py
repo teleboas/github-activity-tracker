@@ -546,6 +546,10 @@ class GitHubCLIActivityTracker:
         # Add any specifically included repos (avoid duplicates)
         if include_repos:
             for repo in include_repos:
+                if repo.lower().endswith('.wiki'):
+                    print(f"Warning: skipping {repo} in --include-repos. "
+                          "Use the parent repository name for wiki edits.", file=sys.stderr)
+                    continue
                 if repo not in repos:
                     repos.append(repo)
 
